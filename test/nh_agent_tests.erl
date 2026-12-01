@@ -1194,6 +1194,73 @@ reports() ->
             end
     end.
 
+%% ------------------------------------------------------------- kept offers
+
+%% An offer kept from before a restart: the first join names it, the download
+%% waits for that join to be answered, and its reports name it too. Only the
+%% first join starts it: a rejoin during the download names it again and
+%% starts nothing more.
+a_kept_offer_is_named_and_downloaded_once_joined_test() ->
+    setup(),
+    {ok, Agent} = nh_agent:start(
+        config(#{
+            resume_update => named_update(),
+            updater => nh_ota_waiting,
+            reconnect_backoff => {10, 20}
+        })
+    ),
+    _ = next_opened(),
+    {JoinRef, Ref, Params} = next_join(Agent),
+    ?assertEqual({<<"fw-uuid">>, ?UPDATE_ID}, inflight(Params)),
+    ?assertEqual(no_event, next_event(100)),
+
+    ok = reply(Agent, JoinRef, Ref, <<"device">>),
+    ?assertMatch({joined, _}, next_event(1000)),
+    wait_for_notice({update_started, '_'}, 1000),
+    Received = wait_for_event(<<"status_update">>, 1000),
+    ?assertEqual(
+        {<<"received">>, ?UPDATE_ID},
+        {maps:get(<<"status">>, Received), maps:get(<<"update_id">>, Received)}
+    ),
+
+    Agent ! {websocket, fake_handle, {closed, disconnected}},
+    ?assertEqual(closed, next_closed()),
+    _ = next_opened(),
+    drain_sent(),
+    {JoinRef2, Ref2, Rejoin} = next_join(Agent),
+    ?assertEqual({<<"fw-uuid">>, ?UPDATE_ID}, inflight(Rejoin)),
+    ok = reply(Agent, JoinRef2, Ref2, <<"device">>),
+    ?assertEqual([], [
+        E
+     || E <- events(), element(1, E) =/= joined, E =/= {disconnected, disconnected}
+    ]),
+
+    nh_agent:stop(Agent).
+
+%% A kept offer does not go over an update armed for the next boot. The join
+%% names the armed update, which is the one NervesHub has in progress, and the
+%% kept offer is refused as `apply_update/2' would be.
+a_kept_offer_waits_for_an_armed_update_test() ->
+    ok = nh_ota_fake_esp:start(),
+    Config = #{esp => nh_ota_fake_esp, updater => nh_ota_armed},
+    {Agent, JoinRef} = join(Config),
+    send_update(Agent, JoinRef, named_update()),
+    wait_for_notice({update_ready, <<"alt.avm">>}, 2000),
+    nh_agent:stop(Agent),
+    flush_events(),
+    drain_sent(),
+
+    Kept = (update(<<"kept-uuid">>))#{<<"update_id">> => ?LATER_UPDATE_ID},
+    {ok, Agent2} = nh_agent:start(config(Config#{resume_update => Kept})),
+    _ = next_opened(),
+    {JoinRef2, Ref2, Params} = next_join(Agent2),
+    ?assertEqual({<<"fw-uuid">>, ?UPDATE_ID}, inflight(Params)),
+    ok = reply(Agent2, JoinRef2, Ref2, <<"device">>),
+    wait_for_notice({update_decision_ignored, armed}, 1000),
+
+    nh_agent:stop(Agent2),
+    nh_ota_fake_esp:stop().
+
 %% The agent does not give up on a download sooner than the download's own
 %% resumes allow: quiet for 400 ms is within two resumes of 200 ms each.
 the_agent_waits_out_the_downloads_own_resumes_test() ->

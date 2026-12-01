@@ -220,6 +220,13 @@
 %% and in those joins as `current_update_id', so NervesHub applies each report
 %% to the update it names. An offer without one is reported without one.
 %%
+%% `resume_update => Payload' is an offer kept from before a restart (the
+%% `Payload' of `{message, <<"update">>, Payload}'). NervesHub does not offer an
+%% update again while it is in progress, so this is how a device that restarts
+%% to download (with only the agent running, say) gets it. The first join names
+%% it, so NervesHub keeps the update, and it is downloaded once joined, as
+%% `apply_update/2' would.
+%%
 %% == Firmware description ==
 %%
 %% `firmware' says where the running firmware's description comes from:
@@ -293,6 +300,7 @@
     download_resumes => pos_integer(),
     keep_open_above => non_neg_integer() | never,
     before_update => fun(() -> ok),
+    resume_update => map(),
     update_retry_backoff => {pos_integer(), pos_integer()},
     transport => module()
 }.
@@ -690,6 +698,10 @@ config_value(keep_open_above, never) ->
     true;
 config_value(keep_open_above, Value) ->
     is_integer(Value) andalso Value >= 0;
+%% Not a number, but a kept offer that is not a map would otherwise be dropped
+%% without a word, and the device would wait for an offer that never comes.
+config_value(resume_update, Value) ->
+    is_map(Value);
 config_value(_Key, _Value) ->
     true.
 

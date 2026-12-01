@@ -95,6 +95,17 @@ a_wrong_number_is_refused_at_start_test() ->
      || {Key, Value} <- Wrong
     ].
 
+%% A kept offer that is not an offer would be dropped without a word, and the
+%% device would wait for an offer NervesHub does not send again.
+a_kept_offer_that_is_not_a_map_is_refused_at_start_test() ->
+    [
+        ?assertEqual(
+            {error, {invalid_config, resume_update, Value}},
+            nerves_hub_link:start(config(#{firmware => none, resume_update => Value}))
+        )
+     || Value <- [<<"{\"update_available\":true}">>, [{update_available, true}], undefined]
+    ].
+
 a_right_number_is_taken_test() ->
     setup(),
     {ok, Pid} = nerves_hub_link:start(
