@@ -1170,14 +1170,21 @@ update_reports(Config, Offer) ->
     nh_agent:stop(Agent),
     Reports.
 
-%% Statuses and progress sent until nothing is for a moment, as `{Status,
-%% Payload}', and progress as `{progress, Payload}'.
+%% Statuses and progress sent until the update ends, `completed' or `failed',
+%% as `{Status, Payload}', and progress as `{progress, Payload}'. Read up to
+%% the end rather than until a quiet moment: the fake downloads pause between
+%% messages, and on a busy machine a pause can outlast any quiet moment short
+%% enough to wait for.
 reports() ->
-    case next_sent(300) of
+    case next_sent(2000) of
         nothing_sent ->
             [];
         Frame ->
             case json:decode(Frame) of
+                [_, _, _, <<"status_update">>, #{<<"status">> := Status} = Payload] when
+                    Status =:= <<"completed">>; Status =:= <<"failed">>
+                ->
+                    [{Status, Payload}];
                 [_, _, _, <<"status_update">>, #{<<"status">> := Status} = Payload] ->
                     [{Status, Payload} | reports()];
                 [_, _, _, <<"update_progress">>, Payload] ->
