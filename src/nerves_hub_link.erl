@@ -214,6 +214,12 @@
 %% the device is installing (`currently_downloading_uuid'), so that a reconnect
 %% in between does not have NervesHub end the update as abandoned.
 %%
+%% An offer from a NervesHub that names its updates carries `update_id'. The
+%% agent sends it back with every progress and status report about that update,
+%% including `ignore_update/2' and `reschedule_update/3' for the latest offer,
+%% and in those joins as `current_update_id', so NervesHub applies each report
+%% to the update it names. An offer without one is reported without one.
+%%
 %% == Firmware description ==
 %%
 %% `firmware' says where the running firmware's description comes from:
@@ -362,6 +368,10 @@ report_error(Agent, Kind, Reason, Opts) ->
 
 %%-----------------------------------------------------------------------------
 %% @doc Report how far through an update the device is, as a percentage.
+%%
+%% For an update the application runs itself; the agent reports its own. This
+%% does not name the update. To name it, send `update_progress' with the
+%% offer's `update_id' in the payload, with `push/3'.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec update_progress(pid(), 0..100) -> ok.
@@ -389,6 +399,8 @@ firmware_validated(Pid) ->
 
 %%-----------------------------------------------------------------------------
 %% @doc Report that an update did not complete.
+%%
+%% As for `update_progress/2', this does not name the update.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec update_failed(pid(), binary()) -> ok.

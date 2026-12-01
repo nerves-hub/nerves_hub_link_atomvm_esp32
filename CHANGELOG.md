@@ -7,6 +7,17 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Reports name the update they are about. A NervesHub that names its updates
+  sends each offer with an `update_id`, and the agent sends it back with every
+  `update_progress` and `status_update` about that update (`received`,
+  `started`, progress, `completed`, `failed`, and `ignored` or `rescheduled`
+  for the latest offer), and as `current_update_id` in every join that sends
+  `currently_downloading_uuid`; `nh_armed` keeps it for an agent started again
+  before the reboot. NervesHub applies each report only to the update it
+  names, so a late one cannot land on a newer update, and a join keeps that
+  update in particular, reopening it if NervesHub had stopped waiting for it
+  (a reboot put off for longer than NervesHub waits, say). An offer without
+  one, from an older NervesHub, is reported as before, with the key left out.
 - The `error_reports` extension (0.1.0): with `extensions => [error_reports]`,
   each crash report `proc_lib` logs goes to NervesHub as a structured report
   (kind, reason, frames, and free heap in `context`), grouped by the platform
