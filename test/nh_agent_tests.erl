@@ -5,6 +5,10 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+%% What NervesHub names an update with: the attempt's UUID.
+-define(UPDATE_ID, <<"5f0c8a5e-2c1d-4f4b-9a37-1e6b2d7c9f10">>).
+-define(LATER_UPDATE_ID, <<"9d2e7b41-6a3f-4c8e-b0d5-3f1a8c6e2b97">>).
+
 %% A transport the test drives by hand: it records what the agent sends and lets
 %% the test deliver socket events. Registered under its own name so the module
 %% callbacks can reach it without the agent knowing it exists.
@@ -835,6 +839,7 @@ an_idle_join_names_no_download_test() ->
     _ = next_opened(),
     {_JoinRef, _Ref, Params} = next_join(Agent),
     ?assertNot(is_map_key(<<"currently_downloading_uuid">>, Params)),
+    ?assertNot(is_map_key(<<"current_update_id">>, Params)),
 
     nh_agent:stop(Agent).
 
@@ -944,6 +949,243 @@ next_join(Agent) ->
     Agent ! {websocket, fake_handle, connected},
     [JoinRef, Ref, <<"device">>, <<"phx_join">>, Params] = json:decode(next_sent(1000)),
     {JoinRef, Ref, Params}.
+
+%% ------------------------------------------------------------- update IDs
+
+%% Every report about an update names it with the `update_id' it was sent with:
+%% `received', `started', progress, `completed' and `failed'.
+every_report_about_an_update_names_it_test() ->
+    lists:foreach(
+        fun({Updater, Kinds}) ->
+            Reports = update_reports(#{updater => Updater}, named_update()),
+            ?assertEqual({Updater, Kinds}, {Updater, [Kind || {Kind, _} <- Reports]}),
+            ?assertEqual(
+                {Updater, [?UPDATE_ID]},
+                {Updater, lists:usort([maps:get(<<"update_id">>, P, none) || {_, P} <- Reports])}
+            )
+        end,
+        [
+            {nh_ota_restarted, [
+                <<"received">>, <<"started">>, <<"started">>, <<"started">>, <<"completed">>
+            ]},
+            {nh_ota_resumed, [<<"received">>, progress, <<"completed">>]},
+            {nh_ota_progress_failed, [<<"received">>, progress, <<"failed">>]}
+        ]
+    ).
+
+%% A NervesHub that does not name its updates sends no `update_id', and one with
+%% none to give may send `null'; NervesHub reads an empty one as none. Each is
+%% reported without the key, rather than with it empty.
+an_update_without_an_id_is_reported_without_one_test() ->
+    lists:foreach(
+        fun(Offer) ->
+            Reports = update_reports(#{updater => nh_ota_resumed}, Offer),
+            ?assertEqual([<<"received">>, progress, <<"completed">>], [K || {K, _} <- Reports]),
+            ?assertEqual([], [P || {_, P} <- Reports, is_map_key(<<"update_id">>, P)])
+        end,
+        [
+            update(<<"fw-uuid">>),
+            (update(<<"fw-uuid">>))#{<<"update_id">> => null},
+            (update(<<"fw-uuid">>))#{<<"update_id">> => <<>>}
+        ]
+    ).
+
+%% The application's answer to an offer names it too: the latest offer it was
+%% told of, and nothing when that offer named nothing.
+an_answer_names_the_latest_offer_test() ->
+    {Agent, JoinRef} = join(#{updates => manual}),
+
+    send_update(Agent, JoinRef, named_update()),
+    ?assertMatch({message, <<"update">>, _}, next_event(1000)),
+    ok = nerves_hub_link:ignore_update(Agent, <<"on battery">>),
+    ?assertEqual(
+        #{
+            <<"status">> => <<"ignored">>,
+            <<"reason">> => <<"on battery">>,
+            <<"update_id">> => ?UPDATE_ID
+        },
+        wait_for_event(<<"status_update">>, 1000)
+    ),
+
+    send_update(Agent, JoinRef, (named_update())#{<<"update_id">> => ?LATER_UPDATE_ID}),
+    ?assertMatch({message, <<"update">>, _}, next_event(1000)),
+    ok = nerves_hub_link:reschedule_update(Agent, 15, <<"busy">>),
+    ?assertEqual(
+        #{
+            <<"status">> => <<"rescheduled">>,
+            <<"delay_for">> => 15,
+            <<"reason">> => <<"busy">>,
+            <<"update_id">> => ?LATER_UPDATE_ID
+        },
+        wait_for_event(<<"status_update">>, 1000)
+    ),
+
+    send_update(Agent, JoinRef, update(<<"fw-uuid">>)),
+    ?assertMatch({message, <<"update">>, _}, next_event(1000)),
+    ok = nerves_hub_link:ignore_update(Agent, <<"on battery">>),
+    ?assertEqual(
+        #{<<"status">> => <<"ignored">>, <<"reason">> => <<"on battery">>},
+        wait_for_event(<<"status_update">>, 1000)
+    ),
+
+    nh_agent:stop(Agent).
+
+%% An answer is about the offer, not the update the agent has in hand: one
+%% declined while another waits for the reboot names the one declined.
+an_answer_while_armed_names_the_offer_test() ->
+    {Agent, JoinRef} = join(#{updater => nh_ota_resumed, updates => manual}),
+    ok = nerves_hub_link:apply_update(Agent, named_update()),
+    wait_for_notice({update_ready, <<"alt.avm">>}, 2000),
+    drain_sent(),
+
+    send_update(Agent, JoinRef, (named_update())#{<<"update_id">> => ?LATER_UPDATE_ID}),
+    ok = nerves_hub_link:ignore_update(Agent, <<"armed">>),
+    Ignored = wait_for_event(<<"status_update">>, 1000),
+    ?assertEqual(?LATER_UPDATE_ID, maps:get(<<"update_id">>, Ignored)),
+
+    nh_agent:stop(Agent).
+
+%% Each join that says which firmware is downloading also says which update, as
+%% `current_update_id': NervesHub keeps that update rather than whichever it has
+%% in progress.
+a_join_during_a_download_names_its_update_test() ->
+    {Agent, JoinRef} = join(#{updater => nh_ota_waiting, reconnect_backoff => {10, 20}}),
+    send_update(Agent, JoinRef, named_update()),
+    wait_for_notice({update_started, '_'}, 1000),
+
+    Agent ! {websocket, fake_handle, {closed, disconnected}},
+    ?assertEqual(closed, next_closed()),
+    _ = next_opened(),
+    drain_sent(),
+    {_JoinRef2, _Ref2, Params} = next_join(Agent),
+    ?assertEqual({<<"fw-uuid">>, ?UPDATE_ID}, inflight(Params)),
+
+    nh_agent:stop(Agent).
+
+%% An offer that does not name its update leaves `current_update_id' out of the
+%% join, which still names the firmware.
+a_join_for_an_update_without_an_id_names_only_the_firmware_test() ->
+    {Agent, JoinRef} = join(#{updater => nh_ota_waiting, reconnect_backoff => {10, 20}}),
+    send_update(Agent, JoinRef, (update(<<"fw-uuid">>))#{<<"update_id">> => null}),
+    wait_for_notice({update_started, '_'}, 1000),
+
+    Agent ! {websocket, fake_handle, {closed, disconnected}},
+    ?assertEqual(closed, next_closed()),
+    _ = next_opened(),
+    drain_sent(),
+    {_JoinRef2, _Ref2, Params} = next_join(Agent),
+    ?assertEqual({<<"fw-uuid">>, none}, inflight(Params)),
+
+    nh_agent:stop(Agent).
+
+%% Armed, the update is not over until the reboot. The join on the socket
+%% opening again names it, and so does the `completed' held for that join.
+a_join_while_armed_names_the_update_test() ->
+    {Agent, JoinRef} = join(#{keep_open_above => never, updater => nh_ota_resumed}),
+    send_update(Agent, JoinRef, named_update()),
+    wait_for_notice({update_ready, <<"alt.avm">>}, 2000),
+
+    ?assertEqual(closed, next_closed()),
+    _ = next_opened(),
+    drain_sent(),
+    {JoinRef2, Ref2, Params} = next_join(Agent),
+    ?assertEqual({<<"fw-uuid">>, ?UPDATE_ID}, inflight(Params)),
+    ok = reply(Agent, JoinRef2, Ref2, <<"device">>),
+    Completed = wait_for_event(<<"status_update">>, 1000),
+    ?assertEqual(
+        {<<"completed">>, ?UPDATE_ID},
+        {maps:get(<<"status">>, Completed), maps:get(<<"update_id">>, Completed)}
+    ),
+
+    nh_agent:stop(Agent).
+
+%% An agent started again before the reboot gets the update's ID back from the
+%% `nh_armed' marker, along with its firmware's UUID.
+an_agent_started_again_while_armed_names_the_update_test() ->
+    ok = nh_ota_fake_esp:start(),
+    Config = #{esp => nh_ota_fake_esp, updater => nh_ota_armed},
+    {Agent, JoinRef} = join(Config),
+    send_update(Agent, JoinRef, named_update()),
+    wait_for_notice({update_ready, <<"alt.avm">>}, 2000),
+    nh_agent:stop(Agent),
+    flush_events(),
+    drain_sent(),
+
+    {ok, Agent2} = nh_agent:start(config(Config)),
+    _ = next_opened(),
+    {_JoinRef2, _Ref2, Params} = next_join(Agent2),
+    ?assertEqual({<<"fw-uuid">>, ?UPDATE_ID}, inflight(Params)),
+
+    nh_agent:stop(Agent2),
+    nh_ota_fake_esp:stop().
+
+%% A failure while the socket was closed for the download goes on the join
+%% after, naming its update, and that join names it too. Once NervesHub has
+%% heard, the update is over, and the join after the backoff names nothing.
+a_failure_while_closed_names_its_update_until_it_is_reported_test() ->
+    {Agent, JoinRef} = join(#{
+        keep_open_above => never,
+        updater => nh_ota_progress_failed,
+        update_retry_backoff => {300, 300}
+    }),
+    send_update(Agent, JoinRef, named_update()),
+    ?assertEqual(closed, next_closed()),
+    wait_for_notice({update_failed, '_'}, 1000),
+    _ = next_opened(),
+    drain_sent(),
+
+    {JoinRef2, Ref2, Params} = next_join(Agent),
+    ?assertEqual({<<"fw-uuid">>, ?UPDATE_ID}, inflight(Params)),
+    ok = reply(Agent, JoinRef2, Ref2, <<"device">>),
+    Failed = wait_for_event(<<"status_update">>, 1000),
+    ?assertEqual(
+        {<<"failed">>, ?UPDATE_ID},
+        {maps:get(<<"status">>, Failed), maps:get(<<"update_id">>, Failed)}
+    ),
+
+    ?assertEqual(closed, next_closed()),
+    _ = next_opened(),
+    drain_sent(),
+    {_JoinRef3, _Ref3, Rejoin} = next_join(Agent),
+    ?assertEqual({none, none}, inflight(Rejoin)),
+
+    nh_agent:stop(Agent).
+
+named_update() ->
+    (update(<<"fw-uuid">>))#{<<"update_id">> => ?UPDATE_ID}.
+
+%% What a join says the device is working on: the firmware, and the update.
+inflight(Params) ->
+    {
+        maps:get(<<"currently_downloading_uuid">>, Params, none),
+        maps:get(<<"current_update_id">>, Params, none)
+    }.
+
+%% The reports an agent sends about one update, from the offer until the
+%% download has had its say.
+update_reports(Config, Offer) ->
+    {Agent, JoinRef} = join(Config),
+    send_update(Agent, JoinRef, Offer),
+    Reports = reports(),
+    nh_agent:stop(Agent),
+    Reports.
+
+%% Statuses and progress sent until nothing is for a moment, as `{Status,
+%% Payload}', and progress as `{progress, Payload}'.
+reports() ->
+    case next_sent(300) of
+        nothing_sent ->
+            [];
+        Frame ->
+            case json:decode(Frame) of
+                [_, _, _, <<"status_update">>, #{<<"status">> := Status} = Payload] ->
+                    [{Status, Payload} | reports()];
+                [_, _, _, <<"update_progress">>, Payload] ->
+                    [{progress, Payload} | reports()];
+                _Other ->
+                    reports()
+            end
+    end.
 
 %% The agent does not give up on a download sooner than the download's own
 %% resumes allow: quiet for 400 ms is within two resumes of 200 ms each.

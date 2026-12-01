@@ -95,6 +95,13 @@
 %% after a download or on any reconnect, would have NervesHub end the update as
 %% abandoned.
 %%
+%% An offer from a NervesHub that names its updates carries `update_id'. Every
+%% progress and status report about that update sends it back, and the joins
+%% above send it as `current_update_id' as well, so NervesHub applies each to
+%% the update it is about and never to a newer one. An application's
+%% `nerves_hub_link:ignore_update/2' or `reschedule_update/3' names the latest
+%% offer. An offer without one leaves the key out of the reports and the joins.
+%%
 %% == Error reports ==
 %%
 %% With the `error_reports' extension enabled, a crash `nh_logger' sees, and a
@@ -653,7 +660,7 @@ handle_event({message, _Topic, <<"identify">>, _Payload}, State) ->
     State;
 handle_event({message, _Topic, <<"update">>, Payload}, State) ->
     notify(State, {message, <<"update">>, Payload}),
-    update_offered(Payload, State);
+    update_offered(Payload, offered(Payload, State));
 handle_event({message, <<"device">>, <<"update_available">>, Payload}, State) ->
     Result = #{
         available => maps:get(<<"available">>, Payload, false) =:= true,
@@ -691,12 +698,13 @@ armed_or_trial(State) ->
         {Marker, {ok, Slot}} when is_pid(Marker) ->
             %% The owner may be new too, and not know a reboot is waiting.
             notify(State, {update_ready, Slot}),
-            %% Set before the channel is, which takes it from join_params/1.
-            Armed = State#{trial => none, armed => Slot},
-            case armed_uuid(Marker) of
-                undefined -> Armed;
-                Uuid -> Armed#{downloading => Uuid}
-            end;
+            %% Set before the channel is, which takes them from join_params/1.
+            {Uuid, UpdateId} = armed_names(Marker),
+            maybe_put(
+                update_id,
+                UpdateId,
+                maybe_put(downloading, Uuid, State#{trial => none, armed => Slot})
+            );
         {Marker, none} when is_pid(Marker) ->
             %% Committed or reverted since: the marker is stale.
             forget_armed(),
@@ -709,11 +717,12 @@ armed_or_trial(State) ->
 %% reboot. AtomVM has no `persistent_term', and anything kept in NVS or RTC
 %% memory would survive the reboot it is meant to notice.
 %%
-%% It keeps the UUID of the firmware armed, for an agent started again before
-%% the reboot: its joins still have to say so (set_downloading/2).
-remember_armed(Uuid) ->
+%% It keeps the names of the update armed, its firmware's UUID and its ID, for
+%% an agent started again before the reboot: its joins still have to say so
+%% (set_inflight/3).
+remember_armed(Names) ->
     forget_armed(),
-    Marker = spawn(fun() -> armed_marker(Uuid) end),
+    Marker = spawn(fun() -> armed_marker(Names) end),
     try register(?ARMED_MARKER, Marker) of
         true -> ok
     catch
@@ -722,29 +731,29 @@ remember_armed(Uuid) ->
     end,
     ok.
 
-armed_marker(Uuid) ->
+armed_marker(Names) ->
     receive
         stop ->
             ok;
-        {uuid, From, Ref} ->
-            From ! {Ref, Uuid},
-            armed_marker(Uuid)
+        {names, From, Ref} ->
+            From ! {Ref, Names},
+            armed_marker(Names)
     end.
 
-%% `undefined' from a marker that does not answer, which only costs the join
-%% the UUID.
-armed_uuid(Marker) ->
+%% `{Uuid, UpdateId}', either `undefined' when the offer had none. Both from a
+%% marker that does not answer, which only costs the join the names.
+armed_names(Marker) ->
     Ref = erlang:monitor(process, Marker),
-    Marker ! {uuid, self(), Ref},
+    Marker ! {names, self(), Ref},
     receive
-        {Ref, Uuid} ->
+        {Ref, Names} ->
             erlang:demonitor(Ref, [flush]),
-            Uuid;
+            Names;
         {'DOWN', Ref, process, _Object, _Reason} ->
-            undefined
+            {undefined, undefined}
     after 1000 ->
         erlang:demonitor(Ref, [flush]),
-        undefined
+        {undefined, undefined}
     end.
 
 forget_armed() ->
@@ -891,14 +900,24 @@ update_decision({apply, _Payload}, #{armed := _Slot} = State) ->
 update_decision({apply, Payload}, State) ->
     start_update(Payload, State);
 update_decision({ignore, Reason}, State) ->
-    status_update(<<"ignored">>, #{<<"reason">> => Reason}, State);
+    send_status(<<"ignored">>, about_offer(#{<<"reason">> => Reason}, State), State);
 %% `delay_for' is in minutes, as NervesHub's docs give it and nerves_hub_link
 %% sends it, and at least `?MIN_RESCHEDULE_MINUTES'.
 update_decision({reschedule, DelayMinutes, Reason}, State) ->
     DelayFor = max(DelayMinutes, ?MIN_RESCHEDULE_MINUTES),
-    status_update(
-        <<"rescheduled">>, #{<<"delay_for">> => DelayFor, <<"reason">> => Reason}, State
+    send_status(
+        <<"rescheduled">>,
+        about_offer(#{<<"delay_for">> => DelayFor, <<"reason">> => Reason}, State),
+        State
     ).
+
+%% The offer an application answers with `ignore_update/2' or
+%% `reschedule_update/3' is the latest it was told of, whether or not the agent
+%% took it: the answer names that one (about_offer/2).
+offered(#{<<"update_available">> := true} = Payload, State) ->
+    maybe_put(offered_update_id, offer_update_id(Payload), State);
+offered(_Payload, State) ->
+    State.
 
 %% A rejoin still waiting out the backoff of an earlier failure is for that
 %% failure: firing in the middle of this download, it would close a socket
@@ -906,7 +925,9 @@ update_decision({reschedule, DelayMinutes, Reason}, State) ->
 %% Should this one fail, it sets its own, and holds its own firmware.
 start_update(Payload, State0) ->
     State1 = maps:remove(held, cancel_timer(rejoin, State0)),
-    State2 = set_downloading(offer_uuid(Payload), State1#{updating => firmware_id(Payload)}),
+    State2 = set_inflight(
+        offer_uuid(Payload), offer_update_id(Payload), State1#{updating => firmware_id(Payload)}
+    ),
     State = status_update(<<"received">>, #{}, State2),
     case before_update(State) of
         ok -> download(Payload, State);
@@ -1056,7 +1077,7 @@ updater({progress, Percent}, State) ->
     download_alive(
         push_event(
             <<"update_progress">>,
-            #{<<"value">> => Percent, <<"stage">> => <<"downloading">>},
+            about_update(#{<<"value">> => Percent, <<"stage">> => <<"downloading">>}, State),
             State
         )
     );
@@ -1070,8 +1091,10 @@ updater({ok, Slot}, State) ->
     %% device on its own is a library that surprises someone.
     notify(State, {update_ready, Slot}),
     %% Still downloading as far as NervesHub knows, until the reboot: see
-    %% set_downloading/2.
-    ok = remember_armed(maps:get(downloading, State, undefined)),
+    %% set_inflight/3.
+    ok = remember_armed({
+        maps:get(downloading, State, undefined), maps:get(update_id, State, undefined)
+    }),
     %% Two `maps:remove/2' rather than `maps:without/2', which AtomVM lacks.
     State1 = status_update(
         <<"completed">>,
@@ -1106,7 +1129,7 @@ update_stalled(State) ->
 update_failed(Reason, Described, State) ->
     notify(State, {update_failed, Reason}),
     %% The download is let go first, so that the failure, once NervesHub has
-    %% heard it, takes `currently_downloading_uuid' out of the join (reported/2).
+    %% heard it, takes the update's names out of the join (reported/2).
     State1 = cancel_timer(update_idle, maps:remove(update, State)),
     State2 = status_update(<<"failed">>, #{<<"reason">> => Described}, State1),
     Failures = maps:get(failed_updates, State2, 0),
@@ -1134,22 +1157,48 @@ update_failed(Reason, Described, State) ->
 %% the join after a socket closed for the download, the reopen after a written
 %% update, any reconnect.
 %%
-%% The UUID is `firmware_meta''s, the one nerves_hub_link and
-%% nerves-hub-link-esp32 send. An offer without one leaves the join as it was.
-%% The join is only built again when the UUID changes: building it reads NVS.
-set_downloading(Uuid, State) ->
-    case maps:get(downloading, State, undefined) of
-        Uuid -> State;
-        _Was -> refresh_join_params(downloading(Uuid, State))
+%% The join names the update twice. `currently_downloading_uuid' is the
+%% firmware's UUID, `firmware_meta''s, the one nerves_hub_link and
+%% nerves-hub-link-esp32 send and every NervesHub reads. `current_update_id' is
+%% the `update_id' the offer came with, from a NervesHub that names its updates:
+%% it keeps that update in particular, abandoning any other, and reopens it if
+%% NervesHub stopped waiting for it. An offer without one leaves its key out.
+%% The join is only built again when either changes: building it reads NVS.
+set_inflight(Uuid, UpdateId, State) ->
+    case {maps:get(downloading, State, undefined), maps:get(update_id, State, undefined)} of
+        {Uuid, UpdateId} ->
+            State;
+        _Was ->
+            refresh_join_params(
+                maybe_put(update_id, UpdateId, maybe_put(downloading, Uuid, State))
+            )
     end.
-
-downloading(undefined, State) -> maps:remove(downloading, State);
-downloading(Uuid, State) -> State#{downloading => Uuid}.
 
 offer_uuid(#{<<"firmware_meta">> := #{<<"uuid">> := Uuid}}) when is_binary(Uuid), Uuid =/= <<>> ->
     Uuid;
 offer_uuid(_Payload) ->
     undefined.
+
+%% `null' or missing from a NervesHub that does not name its updates. NervesHub
+%% reads an empty one as none, so it is none here too.
+offer_update_id(#{<<"update_id">> := Id}) when is_binary(Id), Id =/= <<>> ->
+    Id;
+offer_update_id(_Payload) ->
+    undefined.
+
+%% A report about the update the agent has in hand names it, so NervesHub
+%% applies it to that update and to no other: a report it sends late, after a
+%% reconnect, cannot land on the next one.
+about_update(Payload, State) ->
+    with_update_id(maps:get(update_id, State, undefined), Payload).
+
+%% An application's answer is about the latest offer (offered/2).
+about_offer(Payload, State) ->
+    with_update_id(maps:get(offered_update_id, State, undefined), Payload).
+
+%% Left out, rather than `null' or empty, when there is none to send.
+with_update_id(undefined, Payload) -> Payload;
+with_update_id(UpdateId, Payload) -> Payload#{<<"update_id">> => UpdateId}.
 
 %% Called for each status NervesHub is sent. Once it has heard the update failed
 %% it has ended the update itself, and the next join is a device with nothing
@@ -1158,7 +1207,7 @@ offer_uuid(_Payload) ->
 %% the UUID NervesHub would end the update as abandoned as well as failed. A
 %% download already running again by then is a new update, and keeps its own.
 reported(#{<<"status">> := <<"failed">>}, State) when not is_map_key(update, State) ->
-    set_downloading(undefined, State);
+    set_inflight(undefined, undefined, State);
 reported(_Payload, State) ->
     State.
 
@@ -1182,9 +1231,14 @@ update_retry_delay(Failures, #{config := Config}) ->
     {Min, Max} = maps:get(update_retry_backoff, Config, ?DEFAULT_UPDATE_RETRY_BACKOFF),
     nh_backoff:delay(Failures, Min, Max).
 
-%% Made while the socket is closed for a download, a status update waits for
-%% the next join; NervesHub would not hear it otherwise.
+%% A status of the update in hand, naming it.
 status_update(Status, Extra, State) ->
+    send_status(Status, about_update(Extra, State), State).
+
+%% Made while the socket is closed for a download, a status update waits for
+%% the next join; NervesHub would not hear it otherwise. It keeps the update ID
+%% it was made with.
+send_status(Status, Extra, State) ->
     Payload = Extra#{<<"status">> => Status},
     case
         maps:get(handle, State) =/= undefined andalso nh_channel:joined(maps:get(channel, State))
@@ -1759,8 +1813,8 @@ network_interface(#{config := Config}) ->
 
 %% What the device reports about itself on every join: its firmware, which
 %% protocol version it speaks, whether that firmware has proved itself, whether
-%% it is running because another did not, and the firmware it is updating to,
-%% while it is (set_downloading/2).
+%% it is running because another did not, and the update it is working on,
+%% while it is (set_inflight/3).
 join_params(#{config := Config} = State) ->
     Firmware =
         case maps:get(metadata, Config, undefined) of
@@ -1786,10 +1840,15 @@ join_params(#{config := Config} = State) ->
 
 %% Left out when idle, as nerves-hub-link-esp32 does; NervesHub reads a missing
 %% key and an empty one alike.
-maybe_downloading(Params, #{downloading := Uuid}) ->
-    Params#{<<"currently_downloading_uuid">> => Uuid};
-maybe_downloading(Params, _State) ->
-    Params.
+maybe_downloading(Params, State) ->
+    maybe_put(
+        <<"current_update_id">>,
+        maps:get(update_id, State, undefined),
+        maybe_put(<<"currently_downloading_uuid">>, maps:get(downloading, State, undefined), Params)
+    ).
+
+maybe_put(Key, undefined, Map) -> maps:remove(Key, Map);
+maybe_put(Key, Value, Map) -> Map#{Key => Value}.
 
 refresh_join_params(State) ->
     Channel = nh_channel:set_params(<<"device">>, join_params(State), maps:get(channel, State)),

@@ -292,6 +292,16 @@ on its own connection, and an agent started again before the reboot (`nh_armed`
 keeps the UUID). A socket closed for a download that failed still sends it on
 its first join, which comes before the failure it reports.
 
+A NervesHub that names its updates sends each offer with an `update_id`. Every
+report about that update sends it back: `received`, `started`, progress,
+`completed` and `failed`, including those held for the next join. The joins
+above send it too, as `current_update_id`, and `nh_armed` keeps it with the
+UUID. NervesHub then applies a report only to the update it names, so one that
+arrives late cannot land on a newer update, and a join keeps that update in
+particular, or reopens it if NervesHub had stopped waiting for it. An offer
+without one, from an older NervesHub, leaves the key out of the reports and
+the joins.
+
 A connection that goes quiet for `resume_after_ms` (10 s), fails or closes
 short is dropped, and the rest is asked for from the last byte received with a
 `Range` request. The download gives up only after `resumes` (3) connections in
@@ -328,7 +338,8 @@ nerves_hub_link:reschedule_update(Pid, 60, <<"in use">>).
 
 Ignoring holds further offers back for the deployment's penalty timeout, and
 rescheduling asks for the same offer again after the delay, in whole minutes.
-A delay under 5 minutes is sent as 5, as nerves_hub_link does.
+A delay under 5 minutes is sent as 5, as nerves_hub_link does. Either answer
+names the latest offer by its `update_id`, when it has one.
 
 ### Device-managed updates
 
@@ -621,6 +632,7 @@ healthy and silently stops receiving updates.
 | `meta.firmware_validated` | `false` while the firmware is [on trial](#on-trial) |
 | `meta.firmware_auto_revert_detected` | `true` after a revert, until the next update proves itself |
 | `currently_downloading_uuid` | the offer's `firmware_meta` UUID while an update is [inflight](#updates); left out otherwise |
+| `current_update_id` | the offer's `update_id` at the same times, when it has one; left out otherwise |
 
 After joining it also reports `report_network_interface`, from
 `network_interface`. A function there is asked on each join and as a download
