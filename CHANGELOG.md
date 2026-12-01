@@ -7,6 +7,15 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `resume_update => Payload` starts the agent with an offer kept from before a
+  restart (the `Payload` of `{message, <<"update">>, Payload}`). NervesHub
+  sends an offer once, and not again while its update is in progress, so a
+  device that restarts to download, with only the agent running, needs the
+  one it was sent. The first join names it (`currently_downloading_uuid`, and
+  `current_update_id` when the offer has an `update_id`), so NervesHub keeps
+  the update, and once joined it is downloaded as `apply_update/2` would: not
+  over an update armed for the next boot. One that is not a map is
+  `{error, {invalid_config, resume_update, Value}}` from `start_link`.
 - Reports name the update they are about. A NervesHub that names its updates
   sends each offer with an `update_id`, and the agent sends it back with every
   `update_progress` and `status_update` about that update (`received`,

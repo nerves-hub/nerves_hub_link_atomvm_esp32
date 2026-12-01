@@ -102,6 +102,13 @@
 %% `nerves_hub_link:ignore_update/2' or `reschedule_update/3' names the latest
 %% offer. An offer without one leaves the key out of the reports and the joins.
 %%
+%% `resume_update => Payload' is an offer kept from before a restart, the
+%% `Payload' of `{message, <<"update">>, Payload}'. NervesHub does not offer an
+%% update again while it is in progress, so a device that restarts to download
+%% (to have the heap to itself, say) needs the one it was sent. The first join
+%% names it as above, and once joined it is downloaded as `apply_update/2'
+%% would: not over an update armed for the next boot.
+%%
 %% == Error reports ==
 %%
 %% With the `error_reports' extension enabled, a crash `nh_logger' sees, and a
@@ -237,6 +244,7 @@
     report_buffer => pos_integer(),
     keep_open_above => non_neg_integer() | never,
     before_update => fun(() -> ok),
+    resume_update => map(),
     update_retry_backoff => {pos_integer(), pos_integer()}
 }.
 
@@ -339,7 +347,7 @@ init(Config, Owner) ->
         timers => #{}
     },
 
-    State1 = schedule_alarms(armed_or_trial(State0)),
+    State1 = schedule_alarms(armed_or_trial(resume(Config, State0))),
     Channel = maybe_add_extensions(
         maybe_add_console(nh_channel:new(join_params(State1)), Config), Extensions
     ),
@@ -580,15 +588,17 @@ handle_event({joined, <<"device">>, Response}, State) ->
     State2 = push_event(
         <<"report_network_interface">>, #{<<"interface">> => network_interface(State1)}, State1
     ),
-    case nh_extensions:enabled(maps:get(extensions, State2)) of
-        [] ->
-            State2;
-        _Some ->
-            Wait = maps:get(
-                extensions_fallback_ms, maps:get(config, State2), ?EXTENSIONS_FALLBACK_MS
-            ),
-            set_timer(extensions_fallback, Wait, State2)
-    end;
+    State3 =
+        case nh_extensions:enabled(maps:get(extensions, State2)) of
+            [] ->
+                State2;
+            _Some ->
+                Wait = maps:get(
+                    extensions_fallback_ms, maps:get(config, State2), ?EXTENSIONS_FALLBACK_MS
+                ),
+                set_timer(extensions_fallback, Wait, State2)
+        end,
+    start_resumed(State3);
 handle_event({joined, ?EXTENSIONS, Response}, State) ->
     {Extensions, Actions} = nh_extensions:attach(Response, maps:get(extensions, State)),
     notify(State, {extensions_attached, nh_extensions:attached(Extensions)}),
@@ -917,6 +927,31 @@ update_decision({reschedule, DelayMinutes, Reason}, State) ->
 offered(#{<<"update_available">> := true} = Payload, State) ->
     maybe_put(offered_update_id, offer_update_id(Payload), State);
 offered(_Payload, State) ->
+    State.
+
+%% `resume_update' is an offer the device was sent before a restart and kept.
+%% NervesHub sent it once, and does not send it again while the update it
+%% started is in progress. So the first join names it (set_inflight/3), and
+%% NervesHub keeps that update rather than ending it as abandoned, or reopens it
+%% if it had stopped waiting. Set before the channel is, which takes the names
+%% from join_params/1. An update armed for the next boot is named instead
+%% (armed_or_trial/1, which runs after this): it is the one NervesHub has in
+%% progress. The signed URL in the offer is good for a day.
+resume(#{resume_update := Payload}, State) when is_map(Payload) ->
+    maybe_put(
+        update_id,
+        offer_update_id(Payload),
+        maybe_put(downloading, offer_uuid(Payload), State#{resume => Payload})
+    );
+resume(_Config, State) ->
+    State.
+
+%% Once joined, the kept offer is downloaded without waiting for an offer, as
+%% if the application had applied it: an armed update is refused with
+%% `{update_decision_ignored, armed}'. Only the first join starts it.
+start_resumed(#{resume := Payload} = State) ->
+    update_decision({apply, Payload}, maps:remove(resume, State));
+start_resumed(State) ->
     State.
 
 %% A rejoin still waiting out the backoff of an earlier failure is for that

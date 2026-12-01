@@ -222,13 +222,15 @@ connecting or every signature is decades stale. `start/1` refuses with
 | `download_resumes` | 3 | Download connections in a row that bring nothing before giving up |
 | `keep_open_above` | unset: open | Close the socket while an update downloads unless this many bytes are free in one block, or `never` to always close. See [updates](#updates) |
 | `before_update` | none | A function run before a download starts, to free memory |
+| `resume_update` | none | An offer kept from before a restart, downloaded once joined. See [updates](#updates) |
 | `update_retry_backoff` | `{30000, 3600000}` | First and longest wait before joining again after a failed update, in ms |
 | `transport` | `websocket_client` | |
 
 The numbers are checked at start: one that is not a positive integer (or, for
 the backoffs, a `{Min, Max}` pair of them with `Min =< Max`; for
 `keep_open_above`, a non-negative integer or `never`) is
-`{error, {invalid_config, Key, Value}}` from `start_link`.
+`{error, {invalid_config, Key, Value}}` from `start_link`, and so is a
+`resume_update` that is not a map.
 
 ## Updates
 
@@ -301,6 +303,17 @@ arrives late cannot land on a newer update, and a join keeps that update in
 particular, or reopens it if NervesHub had stopped waiting for it. An offer
 without one, from an older NervesHub, leaves the key out of the reports and
 the joins.
+
+NervesHub sends an offer once, and not again while the update it started is in
+progress. A device that restarts to download, with only the agent running so
+the download has the heap to itself, needs the offer it was sent: keep the
+`Payload` of `{message, <<"update">>, Payload}` and start the agent with
+`resume_update => Payload`. The first join names it, so NervesHub keeps that
+update (or reopens it, if it had stopped waiting), and once joined the agent
+downloads it without waiting for an offer, as `apply_update/2` would. An
+update armed for the next boot comes first: the join names that one, and the
+kept offer is refused with `{update_decision_ignored, armed}`. The signed URL
+in an offer is good for a day.
 
 A connection that goes quiet for `resume_after_ms` (10 s), fails or closes
 short is dropped, and the rest is asked for from the last byte received with a
