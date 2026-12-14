@@ -46,6 +46,9 @@
 %% Bounds how much of the archive is in memory at once.
 -define(CHUNK_SIZE, 1024).
 
+%% How much of the archive is hashed before other processes get a turn.
+-define(YIELD_SIZE, 16384).
+
 %%-----------------------------------------------------------------------------
 %% @doc Whether this platform can read flash at all.
 %%
@@ -286,9 +289,23 @@ consume(Partition, Offset, Remaining, State, Keep, Acc) ->
                     true -> [Chunk | Acc];
                     false -> Acc
                 end,
+            ok = yield(Offset, Offset + Size),
             consume(Partition, Offset + Size, Remaining - Size, NextState, Keep, NextAcc);
         {error, _} = Error ->
             Error
+    end.
+
+%% Let other processes run each time the walk crosses a `YIELD_SIZE' boundary.
+%% AtomVM switches processes by counting calls, not time, and a slice of these
+%% reads can last for seconds: long enough for a call elsewhere in the
+%% application to time out, or for a watchdog to go unfed.
+%%
+%% `after 1' and not `after 0': the compiler turns the latter into no wait.
+yield(From, To) when From div ?YIELD_SIZE =:= To div ?YIELD_SIZE ->
+    ok;
+yield(_From, _To) ->
+    receive
+    after 1 -> ok
     end.
 
 %% Called through apply/3 so that a build on a platform without the esp module
