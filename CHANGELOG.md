@@ -168,6 +168,10 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Reading the firmware's metadata from flash at start lets other processes run
+  every 16 KB. It hashes the whole archive, and where flash reads are slow it
+  held AtomVM's scheduler for seconds at a time: calls elsewhere in the
+  application timed out, and a watchdog could go unfed.
 - Every join sends `currently_downloading_uuid` while NervesHub counts an
   update as inflight: from the offer being taken until NervesHub has heard it
   failed, or until the reboot onto one written and armed. Without it NervesHub
