@@ -168,6 +168,14 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A download keeps less memory from one read to the next. Each chunk was
+  joined to the part of a block not yet written, and what was left after the
+  whole blocks was a window on that join, so the chunk (up to a 16 KB TLS
+  record) stayed alive beside the next read. On an ESP32 without PSRAM, which
+  needs each read in one contiguous block, that took the peak to about 70 KB
+  and a download failed with 53–63 KB free in one block. Whole blocks are now
+  written as windows on the chunk, the remainder is copied (at most 4 KB), and
+  both the reader and the process writing collect after each batch.
 - Every join sends `currently_downloading_uuid` while NervesHub counts an
   update as inflight: from the offer being taken until NervesHub has heard it
   failed, or until the reboot onto one written and armed. Without it NervesHub
