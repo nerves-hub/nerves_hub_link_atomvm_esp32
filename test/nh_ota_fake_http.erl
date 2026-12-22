@@ -18,9 +18,14 @@
 %% data after byte `At' of the body and never answers again, `{At, close}'
 %% closes there. A request with `Range: bytes=N-' gets 206 and the body from
 %% `N'; `ranges/0' says what each request asked for.
+%%
+%% Each chunk is a binary of its own, as a socket read gives, not a window on
+%% the body. `held/0' says the largest binary the downloading process kept, as
+%% seen before each read: a buffer that is a window on a chunk keeps the whole
+%% chunk alive.
 -module(nh_ota_fake_http).
 
--export([serve/1, serve/2, serve_cut/2, fail_connect/0, ranges/0, stop/0, requests/0]).
+-export([serve/1, serve/2, serve_cut/2, fail_connect/0, ranges/0, stop/0, requests/0, held/0]).
 -export([connect/4, request/5, recv/2, close/1]).
 
 -define(NAME, ?MODULE).
@@ -33,6 +38,8 @@ serve(Body) -> serve(Body, 200).
 %%   ranges  whether to honour `Range', true by default
 %%   drops   bytes after which each successive response is cut off, e.g.
 %%           [5000] cuts the first response after 5000 bytes of body
+%%   chunk   bytes per data response, 1500 by default
+%%   owner   the process `held/0' looks at, the caller by default
 serve(Body, Status) when is_integer(Status) ->
     serve(Body, #{status => Status});
 serve(Body, Opts) when is_map(Opts) ->
@@ -41,7 +48,9 @@ serve(Body, Opts) when is_map(Opts) ->
         body => Body,
         status => maps:get(status, Opts, 200),
         honour_ranges => maps:get(ranges, Opts, true),
-        cuts => [{drop, After} || After <- maps:get(drops, Opts, [])]
+        cuts => [{drop, After} || After <- maps:get(drops, Opts, [])],
+        chunk => maps:get(chunk, Opts, 1500),
+        owner => maps:get(owner, Opts, self())
     }).
 
 serve_cut(Body, Cuts) ->
@@ -55,9 +64,15 @@ ranges() -> call(ranges).
 %% The headers of every request made, oldest first.
 requests() -> call(requests).
 
+%% Before each read, the size of the largest binary the `owner' held, oldest
+%% first.
+held() -> call(held).
+
 start(State) ->
     stop(),
-    register(?NAME, spawn(fun() -> loop(State#{batches => [], ranges => [], requests => []}) end)),
+    Defaults = #{chunk => 1500, owner => self()},
+    Initial = maps:merge(Defaults, State#{batches => [], ranges => [], requests => [], held => []}),
+    register(?NAME, spawn(fun() -> loop(Initial) end)),
     ok.
 
 stop() ->
@@ -120,6 +135,9 @@ loop(State) ->
         {From, requests} ->
             From ! {?NAME, lists:reverse(maps:get(requests, State))},
             loop(State);
+        {From, held} ->
+            From ! {?NAME, lists:reverse(maps:get(held, State))},
+            loop(State);
         {From, {request, Headers}} ->
             From ! {?NAME, ok},
             loop(respond(Headers, State));
@@ -132,12 +150,21 @@ loop(State) ->
                     From ! {?NAME, stall},
                     loop(State);
                 [Batch | Rest] ->
+                    %% Before the reply: once the batch is out it can be in the
+                    %% owner's mailbox, which is not what it kept.
+                    Held = [largest(State) | maps:get(held, State)],
                     From ! {?NAME, Batch},
-                    loop(State#{batches => Rest})
+                    loop(State#{batches => Rest, held => Held})
             end
     end.
 
-respond(Headers, #{body := Body, status := Status, cuts := Cuts} = State) ->
+%% The owner waits for this read, so what it holds now is what it carries
+%% from one batch to the next.
+largest(#{owner := Owner}) ->
+    {binary, Binaries} = erlang:process_info(Owner, binary),
+    lists:max([0 | [Size || {_Id, Size, _Refs} <- Binaries]]).
+
+respond(Headers, #{body := Body, status := Status, cuts := Cuts, chunk := Chunk} = State) ->
     {Range, Start} = range(Headers),
     {Code, From} =
         case {Status, maps:get(honour_ranges, State), Start} of
@@ -150,7 +177,7 @@ respond(Headers, #{body := Body, status := Status, cuts := Cuts} = State) ->
             [C | Cs] -> {C, Cs}
         end,
     State#{
-        batches => batches(Body, Code, From, Cut),
+        batches => batches(Body, Code, From, Cut, Chunk),
         cuts => Later,
         ranges => maps:get(ranges, State) ++ [Range],
         requests => [Headers | maps:get(requests, State)]
@@ -167,22 +194,22 @@ range(Headers) ->
             {none, none}
     end.
 
-%% One batch per `recv', 1500 bytes at a time, so a 4096 byte block boundary
+%% One batch per `recv', 1500 bytes at a time by default, so a 4096 byte block boundary
 %% falls mid-chunk. A drop counts from where this response starts; a cut, from
 %% the start of the body.
-batches(Body, Status, From, none) ->
-    batches(Body, Status, From, {byte_size(Body), done});
-batches(Body, Status, From, {drop, After}) ->
+batches(Body, Status, From, none, Size) ->
+    batches(Body, Status, From, {byte_size(Body), done}, Size);
+batches(Body, Status, From, {drop, After}, Size) ->
     End = min(From + After, byte_size(Body)),
     How =
         case End =:= byte_size(Body) of
             true -> done;
             false -> close
         end,
-    batches(Body, Status, From, {End, How});
-batches(Body, Status, From, {At, How}) ->
+    batches(Body, Status, From, {End, How}, Size);
+batches(Body, Status, From, {At, How}, Size) ->
     Part = binary:part(Body, From, At - From),
-    head(Status) ++ [[{data, ref, Chunk}] || Chunk <- chunks(Part, 1500)] ++ ending(How).
+    head(Status) ++ [[{data, ref, Chunk}] || Chunk <- chunks(Part, Size)] ++ ending(How).
 
 head(Status) ->
     [[{status, ref, Status}, {header, ref, {<<"content-type">>, <<"application/octet-stream">>}}]].
@@ -191,6 +218,9 @@ ending(done) -> [[{done, ref}]];
 ending(stall) -> [stall];
 ending(close) -> [].
 
-chunks(<<>>, _Size) -> [];
-chunks(Bin, Size) when byte_size(Bin) =< Size -> [Bin];
-chunks(<<Chunk:1500/binary, Rest/binary>>, Size) -> [Chunk | chunks(Rest, Size)].
+chunks(<<>>, _Size) ->
+    [];
+chunks(Bin, Size) when byte_size(Bin) =< Size -> [binary:copy(Bin)];
+chunks(Bin, Size) ->
+    <<Chunk:Size/binary, Rest/binary>> = Bin,
+    [binary:copy(Chunk) | chunks(Rest, Size)].

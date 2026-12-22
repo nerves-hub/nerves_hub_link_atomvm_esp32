@@ -153,6 +153,36 @@ boot_path_moves_last() ->
     ?assertEqual(?SLOT, maps:get({nerves_hub, pending_slot}, Nvs)),
     ?assertEqual(<<"/dev/partition/by-name/alt.avm">>, maps:get({atomvm, boot_path}, Nvs)).
 
+%% A socket read on a device is up to a 16 KB TLS record, and a board without
+%% PSRAM has to find each one a contiguous block. What the download keeps from
+%% one read to the next must be the part of a block not yet written, not a
+%% window on the read it came from: a 3 KB remainder that keeps a 16 KB read
+%% alive is 16 KB more the next read has to find room beside.
+the_download_keeps_less_than_a_block_between_reads_test() ->
+    ok = nh_ota_fake_esp:start(),
+    Body = <<<<(X rem 256)>> || X <- lists:seq(1, 30000)>>,
+    ok = nh_ota_fake_flash:expect(#{avm_sha256 => digest(Body)}),
+    Payload = payload(Body),
+    Parent = self(),
+    Owner = spawn(fun() ->
+        receive
+            go -> Parent ! {self(), nh_ota:apply_update(Payload, opts(#{}))}
+        end
+    end),
+    %% Bigger than a block and not a multiple of one, so every read leaves a
+    %% remainder.
+    ok = nh_ota_fake_http:serve(Body, #{chunk => 7000, owner => Owner}),
+    Owner ! go,
+    Result =
+        receive
+            {Owner, R} -> R
+        end,
+    Held = nh_ota_fake_http:held(),
+
+    cleanup(ok),
+    ?assertEqual({ok, ?SLOT}, Result),
+    ?assertEqual([], [Size || Size <- Held, Size > 4096]).
+
 %% The half that matters. A download that does not match what NervesHub said it
 %% would be must not reach the boot path.
 a_checksum_mismatch_is_refused_test() ->

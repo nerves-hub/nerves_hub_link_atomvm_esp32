@@ -274,6 +274,9 @@ recv_loop({Reader, _Monitor} = R, #{opts := Opts} = State) ->
                     stop_reader(R),
                     flush(Final);
                 {continue, Next} ->
+                    %% The batch is written: free it before the next read
+                    %% needs room beside it (see `write/2').
+                    true = erlang:garbage_collect(),
                     Reader ! {?MODULE, self(), more},
                     recv_loop(R, Next);
                 %% A server error may pass; another connection is worth it.
@@ -391,6 +394,10 @@ read(Owner, Conn, Http) ->
     case Http:recv(Conn, 0) of
         {ok, Conn2, Responses} ->
             Owner ! {?MODULE, self(), {responses, Responses}},
+            %% What the read left behind (on a device, the record buffer it
+            %% read into) is garbage now, and this process allocates too
+            %% little for a collection to come on its own before the next read.
+            true = erlang:garbage_collect(),
             receive
                 {?MODULE, Owner, more} -> read(Owner, Conn2, Http)
             end;
@@ -442,26 +449,48 @@ restart(State) ->
 %% Buffer to a block, write whole blocks, keep the remainder. The hash covers
 %% the bytes as they arrive, so it catches corruption in flight rather than
 %% re-reading what was just written.
+%%
+%% A read on a device is up to a 16 KB TLS record, and on a board without PSRAM
+%% each one needs a contiguous block. So the chunk is never joined to the
+%% buffer: whole blocks are written as windows on it, and what is kept for the
+%% next read is a copy of the remainder, at most a block. A window would keep
+%% the whole chunk alive until the next read, beside the next one.
 write(Chunk, #{buffer := Buffer, hash := Hash, received := Received} = State) ->
-    Combined = <<Buffer/binary, Chunk/binary>>,
     Next = State#{
         hash => crypto:hash_update(Hash, Chunk), received => Received + byte_size(Chunk)
     },
-    case emit_blocks(Combined, Next) of
+    case emit_blocks(Buffer, Chunk, Next) of
         {ok, Emitted} -> {ok, report(Emitted)};
         {error, _} = Error -> Error
     end.
 
-emit_blocks(Buffer, State) when byte_size(Buffer) < ?BLOCK_SIZE ->
-    {ok, State#{buffer => Buffer}};
-emit_blocks(Buffer, #{slot := Slot, offset := Offset, opts := Opts} = State) ->
-    <<Block:?BLOCK_SIZE/binary, Rest/binary>> = Buffer,
+emit_blocks(Buffer, Chunk, State) when byte_size(Buffer) + byte_size(Chunk) < ?BLOCK_SIZE ->
+    {ok, State#{buffer => binary:copy(<<Buffer/binary, Chunk/binary>>)}};
+emit_blocks(<<>>, Chunk, State) ->
+    emit_whole(Chunk, State);
+emit_blocks(Buffer, Chunk, State) ->
+    Need = ?BLOCK_SIZE - byte_size(Buffer),
+    <<Head:Need/binary, Rest/binary>> = Chunk,
+    case emit_block(<<Buffer/binary, Head/binary>>, State) of
+        {ok, Next} -> emit_whole(Rest, Next);
+        {error, _} = Error -> Error
+    end.
+
+emit_whole(Chunk, State) when byte_size(Chunk) < ?BLOCK_SIZE ->
+    {ok, State#{buffer => binary:copy(Chunk)}};
+emit_whole(<<Block:?BLOCK_SIZE/binary, Rest/binary>>, State) ->
+    case emit_block(Block, State) of
+        {ok, Next} -> emit_whole(Rest, Next);
+        {error, _} = Error -> Error
+    end.
+
+emit_block(Block, #{slot := Slot, offset := Offset, opts := Opts} = State) ->
     case write_sector(Slot, Offset, Block, Opts) of
         ok ->
-            emit_blocks(Rest, State#{
+            {ok, State#{
                 offset => Offset + ?BLOCK_SIZE,
                 written => maps:get(written, State) + ?BLOCK_SIZE
-            });
+            }};
         {error, _} = Error ->
             Error
     end.
