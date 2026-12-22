@@ -168,6 +168,10 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Error reports carry the internal RAM numbers the health report has
+  (`internal_largest_free_block_bytes`, `internal_minimum_free_heap_bytes`),
+  and the `extensions` option type lists `error_reports`. The two were merged
+  separately and missed each other.
 - Every join sends `currently_downloading_uuid` while NervesHub counts an
   update as inflight: from the offer being taken until NervesHub has heard it
   failed, or until the reboot onto one written and armed. Without it NervesHub
